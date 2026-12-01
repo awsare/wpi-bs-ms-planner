@@ -328,25 +328,30 @@ def my_courses(plan):
 
 
 # ----------------------------------------------------------------------------- requirements
-def stats(node, kids, plan):
+def stats(node, kids, plan, inherit=True):
     """(done, summary) for a requirement and everything under it."""
     nid = node["id"]
     rows = [p for p in plan if p["requirement_id"] and
             (p["requirement_id"] == nid or p["requirement_id"].startswith(nid + "/"))]
     cr = sum(float(p["credits"]) for p in rows)
     children = kids.get(nid, [])
-    kids_done = sum(stats(ch, kids, plan)[0] for ch in children) if node["min_children"] else 0
+    # inherit=False: a no-minimum child counts toward min_children once it has a course (no recursion back up).
+    kids_done = sum(stats(ch, kids, plan, False)[0] for ch in children) if node["min_children"] else 0
     done = (bool(rows) and cr >= node["min_credits"] and len(rows) >= node["min_courses"]
             and kids_done >= node["min_children"])
     parts = [f"{cr:g}/{node['min_credits']} cr" if node["min_credits"] else f"{cr:g} cr"]
-    # A catch-all (Free Electives, M.S. Electives) has no minimum of its own: it is done when the degree total is met.
-    root = next((r for r in kids[None] if r["id"] == node["parent_id"]), None)
-    if root and not (node["min_credits"] or node["min_courses"] or node["max_credits"] or children):
-        left = root["min_credits"] - sum(float(p["credits"]) for p in plan
-                                         if p["requirement_id"] and p["requirement_id"].startswith(root["id"] + "/"))
-        done = left <= 0
-        if left > 0:
-            parts.append(f"{left:g} more for the {root['min_credits']}-credit total")
+    parent = next((r for rs in list(kids.values()) for r in rs if r["id"] == node["parent_id"]), None)
+    if parent and not (node["min_credits"] or node["min_courses"] or node["max_credits"] or children):
+        if parent["parent_id"] is None:
+            # A catch-all (Free Electives, M.S. Electives) is done when the degree total is met.
+            left = parent["min_credits"] - sum(float(p["credits"]) for p in plan if p["requirement_id"]
+                                               and p["requirement_id"].startswith(parent["id"] + "/"))
+            done = left <= 0
+            if left > 0:
+                parts.append(f"{left:g} more for the {parent['min_credits']}-credit total")
+        elif inherit:
+            # A pool inside a requirement (Advanced CS > Graduate CS, Other CS) is done when that requirement is.
+            done = stats(parent, kids, plan)[0]
     if node["min_courses"]:
         parts.append(f"{len(rows)}/{node['min_courses']} courses")
     if node["min_children"] and children:
