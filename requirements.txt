@@ -1,5 +1,5 @@
 pandas
 psycopg[binary]
-streamlit
+streamlit==1.65.0
 pyyaml
 requests
