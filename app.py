@@ -60,6 +60,36 @@ def q(sql, params=None):
     return retry(lambda c: c.execute(sql, params).fetchall())
 
 
+PLAN = "SELECT * FROM plan_placements WHERE student_id = %s AND program_id = %s ORDER BY course_code"
+TOTALS = "SELECT * FROM student_credit_totals WHERE student_id = %s AND program_id = %s"
+OPTIONS = "SELECT * FROM get_requirement_options(%s, %s, %s)"
+
+
+def fetch(wanted):
+    """{key: (sql, params)} -> {key: rows}. Per-student reads are cached in the session until the next
+    write/sign-in/sign-out (ver() changes); whatever is missing goes out in ONE pipelined round trip."""
+    k = (ss.sid, ss.program, ver())
+    if ss.get("snap_key") != k:
+        ss.snap_key, ss.snap = k, {}
+    todo = {n: w for n, w in wanted.items() if n not in ss.snap}
+    if todo:
+        def run(c):
+            with c.pipeline():
+                cur = {n: c.execute(sql, p) for n, (sql, p) in todo.items()}
+                return {n: x.fetchall() for n, x in cur.items()}
+        ss.snap.update(retry(run))
+    return {n: ss.snap[n] for n in wanted}
+
+
+def opt_query(req):
+    return ("opt", req), (OPTIONS, (ss.sid, ss.program, req))
+
+
+def subtree(node, kids):
+    """Ids of `node` and its descendants that have a course list (and so an add box with options)."""
+    return ([node["id"]] if node["fillable"] else []) + [i for c in kids.get(node["id"], []) for i in subtree(c, kids)]
+
+
 def ver():
     """Bumped after every write so per-write widgets (add boxes) start fresh from the DB."""
     return ss.get("v", 0)
@@ -78,7 +108,6 @@ def write(*stmts, done=None):
         msg = e.diag.message_primary or str(e)
         st.error(msg + (f"\n\n{e.diag.message_hint}" if e.diag.message_hint else ""), icon=":material/error:")
         return False
-    options.clear()
     ss.v = ver() + 1
     if done:
         ss.toast = done
@@ -120,11 +149,10 @@ def partners(pid):
     return dict(out)
 
 
-@st.cache_data(ttl="5m", max_entries=2000)
-def options(sid, pid, req):
+def options(req):
     """get_requirement_options() for one requirement: {course_code: row}, in the function's order."""
-    rows = q("SELECT * FROM get_requirement_options(%s, %s, %s)", (sid, pid, req))
-    return {r["course_code"]: r for r in rows}
+    n, w = opt_query(req)
+    return {r["course_code"]: r for r in fetch({n: w})[n]}
 
 
 def course_label(code):
@@ -252,7 +280,7 @@ def course_search():
 
 # ----------------------------------------------------------------------------- overview
 def overview(plan):
-    rows = q("SELECT * FROM student_credit_totals WHERE student_id = %s AND program_id = %s", (ss.sid, ss.program))
+    rows = ss.snap[TOTALS]
     totals = {r["path"]: r["min_credits"] for r in requirements(ss.program) if r["path"] in ("bs", "ms")}
     t = rows[0] if rows else {"ug_credits": 0, "ug_required": totals["bs"], "gr_credits": 0, "gr_required": totals["ms"],
                               "total_credits": 0, "total_required": totals["bs"] + totals["ms"]}
@@ -291,40 +319,55 @@ def my_courses(plan):
         st.subheader("My courses", icon=":material/inventory_2:", anchor=False)
         st.caption("Every course you've taken or plan to take. Assign unassigned ones from the requirement "
                    "sections below, where they're marked ✓ taken.")
-        with st.container(horizontal=True, vertical_alignment="bottom"):
-            add = st.multiselect("Add courses", [c for c in courses() if c not in in_plan],
-                                 format_func=course_label, key=f"bank-add-{ver()}",
-                                 placeholder="Search for courses to add", label_visibility="collapsed")
-            clicked = st.button("Add", icon=":material/add:", type="primary", disabled=not add,
-                                key=f"bank-go-{ver()}")
-        if clicked and write(*[("INSERT INTO plan (student_id, program_id, course_code) VALUES (%s, %s, %s) "
-                                "ON CONFLICT DO NOTHING", (ss.sid, ss.program, c)) for c in add],
-                             done=f"Added {len(add)} course{'s' * (len(add) > 1)}"):
-            st.rerun()
+        bank_add(in_plan)
         credits_col = {"Credits": st.column_config.NumberColumn(format="%g")}
         # Tables size to their rows (default auto height); an empty one still shows its header and one blank row.
-        st.markdown(f"**Unassigned** :gray-badge[{len(unassigned)}]")
-        table = pd.DataFrame([{"Course": c, "Title": courses().get(c, {}).get("title"), "Credits": credits_of(c)}
-                              for c in unassigned], columns=["Course", "Title", "Credits"])
-        picked = st.dataframe(table, hide_index=True, on_select="rerun", selection_mode="multi-row",
-                              key=f"bank-{ss.program}-{ver()}", alt="Unassigned courses", column_config=credits_col)
-        gone = [unassigned[i] for i in picked.selection.rows]
-        if gone and st.button(f"Remove selected ({len(gone)})", icon=":material/delete:",
-                              key=f"bank-rm-{ver()}") and write(
-                *[("DELETE FROM plan WHERE student_id = %s AND program_id = %s AND course_code = %s "
-                   "AND requirement_id IS NULL", (ss.sid, ss.program, c)) for c in gone],
-                done=f"Removed {len(gone)} course{'s' * (len(gone) > 1)}"):
-            st.rerun()
+        bank_unassigned(unassigned, credits_col)
+        assigned_table(plan, credits_col)
 
-        assigned = [p for p in plan if p["requirement_id"]]
-        names = {r["id"]: r["name"] for r in requirements(ss.program)}
-        st.markdown(f"**Assigned** :gray-badge[{len(assigned)}]")
-        st.dataframe(pd.DataFrame([{"Course": p["course_code"], "Title": courses().get(p["course_code"], {}).get("title"),
-                                    "Credits": float(p["credits"]), "Requirement": names.get(p["requirement_id"]),
-                                    "Degree": "M.S." if p["degree"] == "ms" else "B.S."}
-                                   for p in assigned], columns=["Course", "Title", "Credits", "Requirement", "Degree"]),
-                     hide_index=True, alt="Assigned courses", column_config=credits_col)
-        st.caption("Unassign a course with ✕ in its requirement below.")
+
+@st.fragment
+def bank_add(in_plan):
+    """Fragment: picking courses to add reruns just this box."""
+    with st.container(horizontal=True, vertical_alignment="bottom"):
+        add = st.multiselect("Add courses", [c for c in courses() if c not in in_plan],
+                             format_func=course_label, key=f"bank-add-{ver()}",
+                             placeholder="Search for courses to add", label_visibility="collapsed")
+        clicked = st.button("Add", icon=":material/add:", type="primary", disabled=not add,
+                            key=f"bank-go-{ver()}")
+    if clicked and write(*[("INSERT INTO plan (student_id, program_id, course_code) VALUES (%s, %s, %s) "
+                            "ON CONFLICT DO NOTHING", (ss.sid, ss.program, c)) for c in add],
+                         done=f"Added {len(add)} course{'s' * (len(add) > 1)}"):
+        st.rerun()
+
+
+@st.fragment
+def bank_unassigned(unassigned, credits_col):
+    """Fragment: selecting rows reruns just this table."""
+    st.markdown(f"**Unassigned** :gray-badge[{len(unassigned)}]")
+    table = pd.DataFrame([{"Course": c, "Title": courses().get(c, {}).get("title"), "Credits": credits_of(c)}
+                          for c in unassigned], columns=["Course", "Title", "Credits"])
+    picked = st.dataframe(table, hide_index=True, on_select="rerun", selection_mode="multi-row",
+                          key=f"bank-{ss.program}-{ver()}", alt="Unassigned courses", column_config=credits_col)
+    gone = [unassigned[i] for i in picked.selection.rows]
+    if gone and st.button(f"Remove selected ({len(gone)})", icon=":material/delete:",
+                          key=f"bank-rm-{ver()}") and write(
+            *[("DELETE FROM plan WHERE student_id = %s AND program_id = %s AND course_code = %s "
+               "AND requirement_id IS NULL", (ss.sid, ss.program, c)) for c in gone],
+            done=f"Removed {len(gone)} course{'s' * (len(gone) > 1)}"):
+        st.rerun()
+
+
+def assigned_table(plan, credits_col):
+    assigned = [p for p in plan if p["requirement_id"]]
+    names = {r["id"]: r["name"] for r in requirements(ss.program)}
+    st.markdown(f"**Assigned** :gray-badge[{len(assigned)}]")
+    st.dataframe(pd.DataFrame([{"Course": p["course_code"], "Title": courses().get(p["course_code"], {}).get("title"),
+                                "Credits": float(p["credits"]), "Requirement": names.get(p["requirement_id"]),
+                                "Degree": "M.S." if p["degree"] == "ms" else "B.S."}
+                               for p in assigned], columns=["Course", "Title", "Credits", "Requirement", "Degree"]),
+                 hide_index=True, alt="Assigned courses", column_config=credits_col)
+    st.caption("Unassign a course with ✕ in its requirement below.")
 
 
 # ----------------------------------------------------------------------------- requirements
@@ -419,7 +462,7 @@ def picker(node, kids, plan):
     # Complete (this requirement plus its sub-requirements): no add box.
     if stats(node, kids, plan)[0]:
         return
-    opts = options(ss.sid, ss.program, req)
+    opts = options(req)
     if not opts:
         st.caption("No more eligible courses.")
         return
@@ -474,27 +517,38 @@ def render(node, kids, plan):
             render(ch, kids, plan)
 
 
-def requirement_tree(plan):
+def tree():
     kids = defaultdict(list)
     for r in requirements(ss.program):
         kids[r["parent_id"]].append(r)
+    return kids
+
+
+@st.fragment
+def section(top, kids, plan):
+    """A fragment, so opening/closing it reruns only this section, not the whole page."""
+    done, text, started = stats(top, kids, plan)
+    # The label is part of the expander's identity, so a changed credit count would make a
+    # new, closed expander. Remember open/closed ourselves and pass it back in.
+    label = f"{top['name']} {badge(done, text, started)}"
+    wkey, okey = f"exp-{top['id']}-{label}", f"open-{top['id']}"
+    exp = st.expander(label, expanded=ss.get(okey, False), key=wkey,
+                      icon=":material/check_circle:" if done else ":material/radio_button_unchecked:",
+                      on_change=lambda w=wkey, o=okey: ss.update({o: ss[w]}))
+    with exp:
+        if exp.open:  # closed sections skip building their widgets and option queries
+            fetch(dict(opt_query(r) for r in subtree(top, kids)))  # no-op unless just opened
+            render(top, kids, plan)
+
+
+def requirement_tree(plan, kids):
     for col, root in zip(st.columns(2, gap="large"), kids[None]):
         with col:
             bs = root["path"] == "bs"
             st.header("Undergraduate" if bs else "Graduate", anchor=False)
             st.caption(root["name"])
             for top in kids[root["id"]]:
-                done, text, started = stats(top, kids, plan)
-                # The label is part of the expander's identity, so a changed credit count would make a
-                # new, closed expander. Remember open/closed ourselves and pass it back in.
-                label = f"{top['name']} {badge(done, text, started)}"
-                wkey, okey = f"exp-{top['id']}-{label}", f"open-{top['id']}"
-                exp = st.expander(label, expanded=ss.get(okey, False), key=wkey,
-                                  icon=":material/check_circle:" if done else ":material/radio_button_unchecked:",
-                                  on_change=lambda w=wkey, o=okey: ss.update({o: ss[w]}))
-                with exp:
-                    if exp.open:  # closed sections skip building their widgets and option queries
-                        render(top, kids, plan)
+                section(top, kids, plan)
 
 
 # ----------------------------------------------------------------------------- page
@@ -513,11 +567,15 @@ def main():
             course_search()
 
     # One row per requirement a course fills (a double count fills two), with what it's worth there.
-    plan = q("SELECT * FROM plan_placements WHERE student_id = %s AND program_id = %s ORDER BY course_code",
-             (ss.sid, ss.program))
+    kids = tree()
+    wanted = {PLAN: (PLAN, (ss.sid, ss.program)), TOTALS: (TOTALS, (ss.sid, ss.program))}
+    for top in [t for root in kids[None] for t in kids[root["id"]]]:
+        if ss.get(f"open-{top['id']}"):  # open sections need their options: fetch them with the plan
+            wanted.update(dict(opt_query(r) for r in subtree(top, kids)))
+    plan = fetch(wanted)[PLAN]
     overview(plan)
     my_courses(plan)
-    requirement_tree(plan)
+    requirement_tree(plan, kids)
 
 
 if __name__ == "__main__":
