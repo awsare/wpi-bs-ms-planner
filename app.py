@@ -219,7 +219,7 @@ def sign_in_page():
                 return
             st.markdown(f"**No profile for ID {sid} yet. Create one:**")
             year = st.selectbox("Graduation year", YEARS)
-            new_pw = st.text_input("Choose a password", type="password", key=f"new-{sid}")
+            new_pw = st.text_input("Choose a password (do not use your school account password)", type="password", key=f"new-{sid}")
             # HUA depth topic is set later from the sidebar.
             if st.button("Create profile", type="primary", width="stretch"):
                 if len(new_pw) < 6:
@@ -426,7 +426,7 @@ def option_tags(o):
     """Chips under each option in the course picker: (style, text)."""
     return ([("taken", "✓ Taken")] if o["is_taken"] else []) + \
         ([("double", "⇄ Double-countable")] if o["is_double_countable"] else []) + \
-        ([("popular", f"★ {float(o['pct_chosen'] or 0):g}% chose")] if o["tier"] <= 4 else []) + \
+        ([("popular", f"★ {float(o['pct_chosen']):.0f}% chose")] if o["tier"] <= 4 and (o["pct_chosen"] or 0) >= 33 else []) + \
         ([("", o["hua_role"])] if o["hua_role"] else [])
 
 
