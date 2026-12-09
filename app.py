@@ -25,6 +25,9 @@
 #            based on the team's Figma mockup (v3 - grad and undergrad).
 # -----------------------------------------------------------------------------
 """
+import hashlib
+import hmac
+import os
 from collections import defaultdict
 
 import pandas as pd
@@ -172,16 +175,24 @@ def sign_in(sid):
     ss.sid = sid
     ss.grad_year = int(stu["grad_year"]) if stu["grad_year"] else None
     ss.hua_depth = stu["hua_depth"]
-    ss.email = stu["student_email"]
     ss.program = mine[0]["program_id"] if mine else next(iter(programs()))
     ss.pop("lookup", None)
     ss.v = ver() + 1
 
 
 def sign_out():
-    for k in ("sid", "grad_year", "hua_depth", "email", "program", "lookup"):
+    for k in ("sid", "grad_year", "hua_depth", "program", "lookup", "known"):
         ss.pop(k, None)
     ss.v = ver() + 1
+
+
+def hash_pw(pw, salt=None):
+    salt = salt or os.urandom(16)
+    return f"{salt.hex()}${hashlib.scrypt(pw.encode(), salt=salt, n=2**14, r=8, p=1).hex()}"
+
+
+def check_pw(pw, stored):
+    return bool(stored) and hmac.compare_digest(hash_pw(pw, bytes.fromhex(stored.split("$")[0])), stored)
 
 
 def sign_in_page():
@@ -190,27 +201,33 @@ def sign_in_page():
         st.title("WPI BS/MS planner", anchor=False)
         st.caption("Track the courses you've taken, fill each B.S. and M.S. requirement, "
                    "and choose which courses to double count.")
-        with st.form("sign-in"):
+        with st.container(border=True):  # one box; Enter on the ID reveals the password field below it
             raw = st.text_input("Student ID", placeholder="e.g. 901234567", max_chars=9,
                                 validate=(r"^\d+$", "Use digits only."))
-            if st.form_submit_button("Sign in", type="primary", icon=":material/login:", width="stretch") and raw:
-                ss.lookup = int(raw)  # student.student_id is BIGINT
-        sid = ss.get("lookup")
-        if sid is None:
-            return
-        if q("SELECT 1 FROM student WHERE student_id = %s", (sid,)):
-            sign_in(sid)
-            st.rerun()
-        with st.form("register"):
-            st.markdown(f"**No profile for ID {sid:.0f} yet. Create one:**")
+            sid = int(raw) if raw else None  # student.student_id is BIGINT
+            if sid is None:
+                return
+            if sid != ss.get("lookup"):
+                ss.lookup, ss.known = sid, bool(q("SELECT 1 FROM student WHERE student_id = %s", (sid,)))
+            if ss.known:
+                pw = st.text_input("Password", type="password", key=f"pw-{sid}")
+                if st.button("Sign in", type="primary", icon=":material/login:", width="stretch"):
+                    if check_pw(pw, q("SELECT pw_hash FROM student WHERE student_id = %s", (sid,))[0]["pw_hash"]):
+                        sign_in(sid)
+                        st.rerun()
+                    st.error("Wrong password.", icon=":material/error:")
+                return
+            st.markdown(f"**No profile for ID {sid} yet. Create one:**")
             year = st.selectbox("Graduation year", YEARS)
-            email = st.text_input("Email", type="email")
+            new_pw = st.text_input("Choose a password", type="password", key=f"new-{sid}")
             # HUA depth topic is set later from the sidebar.
-            if st.form_submit_button("Create profile", type="primary", width="stretch") and write(
-                    ("INSERT INTO student (student_id, grad_year, student_email) VALUES (%s, %s, %s)",
-                     (sid, year, email or None)), done="Profile created"):
-                sign_in(sid)
-                st.rerun()
+            if st.button("Create profile", type="primary", width="stretch"):
+                if len(new_pw) < 6:
+                    st.error("Use a password of at least 6 characters.", icon=":material/error:")
+                elif write(("INSERT INTO student (student_id, grad_year, pw_hash) VALUES (%s, %s, %s)",
+                            (sid, year, hash_pw(new_pw))), done="Profile created"):
+                    sign_in(sid)
+                    st.rerun()
 
 
 def save_profile():
@@ -223,8 +240,6 @@ def sidebar():
     split = {pid: [part.split(" in ", 1)[1] for part in name.split(" / ")] for pid, name in programs().items()}
     with st.sidebar:
         st.header(f"Student {ss.sid:.0f}", icon=":material/account_circle:", anchor=False)
-        if ss.email:
-            st.caption(ss.email)
         bs, ms = split[ss.program]
         majors = sorted({b for b, _ in split.values()})
         bs = st.selectbox("B.S. major", majors, index=majors.index(bs),

@@ -27,10 +27,11 @@ An unofficial Streamlit app for planning a WPI combined B.S./M.S. degree. Pick y
 - **Double-count checks**, including the 40% limit
 - **HUA rules** (depth, breadth, seminar, elective)
 - **ISU extra credit** handling
+- **Student ID and password sign-in**: new IDs create a profile with a password
 
 ## Database
 
-All rules live in the Postgres database (hosted on Neon). `app.py` only reads and writes rows. Rule violations are raised by database triggers, and the app shows their messages as-is.
+All rules live in the Postgres database (hosted on Neon). `app.py` only reads and writes rows. Passwords are stored as salted scrypt hashes in `student.pw_hash`, and the app connects with a limited role that can read everything but only write `student` and `plan`. Rule violations are raised by database triggers, and the app shows their messages as-is.
 
 ![ER diagram (version 6)](docs/er-diagram.png)
 
@@ -74,10 +75,10 @@ docs/
 ## Limitations
 
 - Not official advising. Confirm your plan with your advisor.
-- Only covers the class of 2028 tracking sheets.
+- Only covers the class of 2028 tracking sheets. Graduation year field does not change requirement data.
 - Course listings were last scraped on November 15, 2026, so they may not reflect later changes. Program requirement data may also be out of date.
 - Course planner only, no timed scheduling.
-- No secure login system.
+- Sign-in is a simple student ID and password. There is no password reset, so a forgotten password needs a database edit.
 
 ## Team
 
